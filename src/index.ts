@@ -1,0 +1,249 @@
+import Fastify from 'fastify'
+import cors from '@fastify/cors'
+import { PrismaClient } from '@prisma/client'
+import { randomBytes } from 'crypto'
+
+const prisma = new PrismaClient()
+const app = Fastify({ logger: true })
+
+await app.register(cors, { origin: true })
+
+// ===== Helpers =====
+function genReferralCode() {
+  return randomBytes(4).toString('hex')
+}
+
+async function getOrCreateUser(telegramId: string, username?: string, firstName?: string) {
+  let user = await prisma.user.findUnique({
+    where: { telegramId },
+    include: {
+      miners: { include: { miner: true }, where: { isActive: true } },
+    },
+  })
+
+  if (!user) {
+    user = await prisma.user.create({
+      data: {
+        telegramId,
+        username,
+        firstName,
+        referralCode: genReferralCode(),
+        balanceGram: 1.0, // стартовый бонус для теста
+      },
+      include: {
+        miners: { include: { miner: true }, where: { isActive: true } },
+      },
+    })
+  }
+
+  return user
+}
+
+function calcPowerAndIncome(miners: any[]) {
+  let power = 0
+  let income = 0
+  for (const um of miners) {
+    if (um.isActive && new Date(um.expiresAt) > new Date()) {
+      power += um.miner.powerGh
+      income += um.miner.dailyIncome
+    }
+  }
+  return { power, income }
+}
+
+// ===== Routes =====
+
+// Получить / создать пользователя
+app.get('/api/me', async (req, reply) => {
+  const q = req.query as any
+  const telegramId = q.telegramId || 'dev-user-1'
+  const user = await getOrCreateUser(telegramId, q.username, q.firstName)
+  const { power, income } = calcPowerAndIncome(user.miners)
+
+  return {
+    id: user.id,
+    telegramId: user.telegramId,
+    username: user.username,
+    firstName: user.firstName,
+    balanceGram: user.balanceGram,
+    totalEarned: user.totalEarned,
+    totalDeposited: user.totalDeposited,
+    totalWithdrawn: user.totalWithdrawn,
+    referralCode: user.referralCode,
+    checkinStreak: user.checkinStreak,
+    lastCheckin: user.lastCheckin,
+    powerGh: power,
+    dailyIncome: income,
+    miners: user.miners.map((um) => ({
+      id: um.id,
+      minerId: um.minerId,
+      name: um.miner.name,
+      powerGh: um.miner.powerGh,
+      dailyIncome: um.miner.dailyIncome,
+      slot: um.slot,
+      expiresAt: um.expiresAt,
+      isActive: um.isActive,
+    })),
+  }
+})
+
+// Каталог майнеров
+app.get('/api/miners', async () => {
+  return prisma.miner.findMany({ orderBy: { powerGh: 'asc' } })
+})
+
+// Купить майнер
+app.post('/api/miners/buy', async (req, reply) => {
+  const body = req.body as any
+  const telegramId = body.telegramId || 'dev-user-1'
+  const minerId = body.minerId
+
+  if (!minerId) {
+    return reply.code(400).send({ error: 'minerId required' })
+  }
+
+  const user = await getOrCreateUser(telegramId)
+  const miner = await prisma.miner.findUnique({ where: { id: minerId } })
+
+  if (!miner) {
+    return reply.code(404).send({ error: 'Miner not found' })
+  }
+
+  if (user.balanceGram < miner.priceGram) {
+    return reply.code(400).send({ error: 'Недостаточно GRAM', balance: user.balanceGram })
+  }
+
+  const expiresAt = new Date()
+  expiresAt.setDate(expiresAt.getDate() + miner.lifetimeDays)
+
+  // Списываем баланс + создаём майнер + транзакцию
+  const [updatedUser, userMiner] = await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: { balanceGram: { decrement: miner.priceGram } },
+    }),
+    prisma.userMiner.create({
+      data: {
+        userId: user.id,
+        minerId: miner.id,
+        expiresAt,
+        isActive: true,
+      },
+      include: { miner: true },
+    }),
+    prisma.transaction.create({
+      data: {
+        userId: user.id,
+        type: 'buy_miner',
+        amount: -miner.priceGram,
+        meta: JSON.stringify({ minerId: miner.id, name: miner.name }),
+      },
+    }),
+  ])
+
+  return {
+    success: true,
+    balanceGram: updatedUser.balanceGram,
+    miner: {
+      id: userMiner.id,
+      minerId: userMiner.minerId,
+      name: userMiner.miner.name,
+      powerGh: userMiner.miner.powerGh,
+      dailyIncome: userMiner.miner.dailyIncome,
+      expiresAt: userMiner.expiresAt,
+    },
+  }
+})
+
+// Забрать доход (упрощённо — начисляем dailyIncome * дни с lastClaim, но пока просто дневной)
+app.post('/api/income/claim', async (req, reply) => {
+  const body = req.body as any
+  const telegramId = body.telegramId || 'dev-user-1'
+
+  const user = await getOrCreateUser(telegramId)
+  const fullUser = await prisma.user.findUnique({
+    where: { id: user.id },
+    include: { miners: { include: { miner: true }, where: { isActive: true } } },
+  })
+
+  if (!fullUser) return reply.code(404).send({ error: 'User not found' })
+
+  const { income } = calcPowerAndIncome(fullUser.miners)
+  if (income <= 0) {
+    return reply.code(400).send({ error: 'Нет активного дохода' })
+  }
+
+  // Для теста начисляем 1 день дохода
+  const amount = income
+
+  const updated = await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        balanceGram: { increment: amount },
+        totalEarned: { increment: amount },
+      },
+    }),
+    prisma.transaction.create({
+      data: {
+        userId: user.id,
+        type: 'claim_income',
+        amount,
+      },
+    }),
+  ])
+
+  return {
+    success: true,
+    claimed: amount,
+    balanceGram: updated[0].balanceGram,
+  }
+})
+
+// Ежедневная отметка
+app.post('/api/tasks/checkin', async (req, reply) => {
+  const body = req.body as any
+  const telegramId = body.telegramId || 'dev-user-1'
+
+  const user = await getOrCreateUser(telegramId)
+  const now = new Date()
+  const last = user.lastCheckin ? new Date(user.lastCheckin) : null
+
+  if (last) {
+    const diffHours = (now.getTime() - last.getTime()) / (1000 * 60 * 60)
+    if (diffHours < 20) {
+      return reply.code(400).send({ error: 'Уже отмечались сегодня', nextIn: Math.ceil(24 - diffHours) + 'ч' })
+    }
+  }
+
+  const streak = last && (now.getTime() - last.getTime()) / (1000 * 60 * 60) < 48
+    ? user.checkinStreak + 1
+    : 1
+
+  const rewards = [1, 1.5, 2, 2.5, 3, 4, 5]
+  const rewardGh = rewards[Math.min(streak - 1, 6)]
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      lastCheckin: now,
+      checkinStreak: streak,
+    },
+  })
+
+  return {
+    success: true,
+    streak,
+    rewardGh,
+    message: `День ${streak}! +${rewardGh} GH/s`,
+  }
+})
+
+// Health
+app.get('/api/health', async () => ({ ok: true }))
+
+// Start
+const port = Number(process.env.PORT) || 3001
+app.listen({ port, host: '0.0.0.0' }).then(() => {
+  console.log(`Backend running on http://localhost:${port}`)
+})
