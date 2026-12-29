@@ -155,7 +155,7 @@ app.post('/api/miners/buy', async (req, reply) => {
   }
 })
 
-// Забрать доход (упрощённо — начисляем dailyIncome * дни с lastClaim, но пока просто дневной)
+// Забрать доход (автоначисление по времени)
 app.post('/api/income/claim', async (req, reply) => {
   const body = req.body as any
   const telegramId = body.telegramId || 'dev-user-1'
@@ -173,17 +173,43 @@ app.post('/api/income/claim', async (req, reply) => {
     return reply.code(400).send({ error: 'Нет активного дохода' })
   }
 
-  // Для теста начисляем 1 день дохода
-  const amount = income
+  // Считаем время с последнего клейма
+  const now = new Date()
+  const lastClaim = fullUser.lastCheckin || fullUser.createdAt || now
+  const hoursPassed = (now.getTime() - new Date(lastClaim).getTime()) / (1000 * 60 * 60)
+  
+  // Доход за прошедшее время (income = дневной доход)
+  const earnedAmount = (income / 24) * Math.min(hoursPassed, 24) // максимум 24 часа
+
+  if (earnedAmount < 0.000001) {
+    return reply.code(400).send({ error: 'Слишком мало для вывода', earned: earnedAmount })
+  }
 
   const updated = await prisma.$transaction([
     prisma.user.update({
       where: { id: user.id },
       data: {
-        balanceGram: { increment: amount },
-        totalEarned: { increment: amount },
+        balanceGram: { increment: earnedAmount },
+        totalEarned: { increment: earnedAmount },
+        lastCheckin: now, // обновляем время последнего клейма
       },
     }),
+    prisma.transaction.create({
+      data: {
+        userId: user.id,
+        type: 'claim_income',
+        amount: earnedAmount,
+      },
+    }),
+  ])
+
+  return {
+    success: true,
+    claimed: earnedAmount,
+    balanceGram: updated[0].balanceGram,
+    hoursPassed: Math.round(hoursPassed * 100) / 100,
+  }
+})
     prisma.transaction.create({
       data: {
         userId: user.id,
