@@ -251,3 +251,39 @@ const port = Number(process.env.PORT) || 3001
 app.listen({ port, host: '0.0.0.0' }).then(() => {
   console.log(`Backend running on http://localhost:${port}`)
 })
+
+// Выигрыш с колеса
+app.post('/api/wheel/win', async (req, reply) => {
+  const body = req.body as any
+  const telegramId = body.telegramId || 'dev-user-1'
+  const amount = body.amount || 0
+
+  if (amount <= 0 || amount > 0.1) {
+    return reply.code(400).send({ error: 'Invalid amount' })
+  }
+
+  const user = await getOrCreateUser(telegramId)
+
+  const updated = await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        balanceGram: { increment: amount },
+        totalEarned: { increment: amount },
+      },
+    }),
+    prisma.transaction.create({
+      data: {
+        userId: user.id,
+        type: 'wheel_win',
+        amount,
+      },
+    }),
+  ])
+
+  return {
+    success: true,
+    won: amount,
+    balanceGram: updated[0].balanceGram,
+  }
+})
