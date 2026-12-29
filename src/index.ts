@@ -8,7 +8,6 @@ const app = Fastify({ logger: true })
 
 await app.register(cors, { origin: true })
 
-// ===== Helpers =====
 function genReferralCode() {
   return randomBytes(4).toString('hex')
 }
@@ -28,7 +27,7 @@ async function getOrCreateUser(telegramId: string, username?: string, firstName?
         username,
         firstName,
         referralCode: genReferralCode(),
-        balanceGram: 1.0, // стартовый бонус для теста
+        balanceGram: 1.0,
       },
       include: {
         miners: { include: { miner: true }, where: { isActive: true } },
@@ -51,10 +50,8 @@ function calcPowerAndIncome(miners: any[]) {
   return { power, income }
 }
 
-// ===== Routes =====
-
-// Получить / создать пользователя
-app.get('/api/me', async (req, reply) => {
+// Получить пользователя
+app.get('/api/me', async (req) => {
   const q = req.query as any
   const telegramId = q.telegramId || 'dev-user-1'
   const user = await getOrCreateUser(telegramId, q.username, q.firstName)
@@ -116,7 +113,6 @@ app.post('/api/miners/buy', async (req, reply) => {
   const expiresAt = new Date()
   expiresAt.setDate(expiresAt.getDate() + miner.lifetimeDays)
 
-  // Списываем баланс + создаём майнер + транзакцию
   const [updatedUser, userMiner] = await prisma.$transaction([
     prisma.user.update({
       where: { id: user.id },
@@ -173,13 +169,11 @@ app.post('/api/income/claim', async (req, reply) => {
     return reply.code(400).send({ error: 'Нет активного дохода' })
   }
 
-  // Считаем время с последнего клейма
   const now = new Date()
   const lastClaim = fullUser.lastCheckin || fullUser.createdAt || now
   const hoursPassed = (now.getTime() - new Date(lastClaim).getTime()) / (1000 * 60 * 60)
   
-  // Доход за прошедшее время (income = дневной доход)
-  const earnedAmount = (income / 24) * Math.min(hoursPassed, 24) // максимум 24 часа
+  const earnedAmount = (income / 24) * Math.min(hoursPassed, 24)
 
   if (earnedAmount < 0.000001) {
     return reply.code(400).send({ error: 'Слишком мало для вывода', earned: earnedAmount })
@@ -191,7 +185,7 @@ app.post('/api/income/claim', async (req, reply) => {
       data: {
         balanceGram: { increment: earnedAmount },
         totalEarned: { increment: earnedAmount },
-        lastCheckin: now, // обновляем время последнего клейма
+        lastCheckin: now,
       },
     }),
     prisma.transaction.create({
@@ -208,21 +202,6 @@ app.post('/api/income/claim', async (req, reply) => {
     claimed: earnedAmount,
     balanceGram: updated[0].balanceGram,
     hoursPassed: Math.round(hoursPassed * 100) / 100,
-  }
-})
-    prisma.transaction.create({
-      data: {
-        userId: user.id,
-        type: 'claim_income',
-        amount,
-      },
-    }),
-  ])
-
-  return {
-    success: true,
-    claimed: amount,
-    balanceGram: updated[0].balanceGram,
   }
 })
 
@@ -268,7 +247,6 @@ app.post('/api/tasks/checkin', async (req, reply) => {
 // Health
 app.get('/api/health', async () => ({ ok: true }))
 
-// Start
 const port = Number(process.env.PORT) || 3001
 app.listen({ port, host: '0.0.0.0' }).then(() => {
   console.log(`Backend running on http://localhost:${port}`)
